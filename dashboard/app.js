@@ -11,16 +11,21 @@
   var state = { q: '', category: 'all', chain: 'all', watch: false, tab: 'pre-token', sort: 'implied', dir: -1, selected: null };
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+  function clamp(value, lo, hi) {
+    return Math.min(hi, Math.max(lo, value));
+  }
   function fmtUsd(n) {
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
-    if (Math.abs(n) >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
-    if (Math.abs(n) >= 1e6) return '$' + (n / 1e6).toFixed(1) + 'M';
-    if (Math.abs(n) >= 1e3) return '$' + Math.round(n / 1e3) + 'K';
+    var magnitude = Math.abs(n);
+    if (magnitude >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
+    if (magnitude >= 1e6) return '$' + (n / 1e6).toFixed(1) + 'M';
+    if (magnitude >= 1e3) return '$' + Math.round(n / 1e3) + 'K';
     return usd.format(n);
   }
   function fmtPct(n) {
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
-    return (n > 0 ? '+' : '') + n.toFixed(2) + '%';
+    var sign = n > 0 ? '+' : '';
+    return sign + n.toFixed(2) + '%';
   }
   function fmtAge(days) {
     if (days === null || days === undefined) return 'unknown';
@@ -31,13 +36,17 @@
   // snapshot figures and checks the number board.json carries, so the page's
   // code and the board's data are visibly the same arithmetic.
   function impliedOf(row, model) {
-    var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
+    var change = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
+    var growth = clamp(change, model.growth_floor, model.growth_cap);
     var weight = growth >= 0 ? model.growth_weight_up : model.growth_weight_down;
     var growthMult = 1 + (growth / 100) * weight;
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
-    var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-    var chainMult = 1 + Math.min(Math.max((row.chains || []).length - 1, 0), model.chain_max_steps) * model.chain_step;
-    return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * growthMult * maturity * chainMult));
+    var ageCapped = clamp(age, 0, model.maturity_days);
+    var maturity = model.maturity_floor + (ageCapped / model.maturity_days) * model.maturity_range;
+    var extraChains = clamp((row.chains || []).length - 1, 0, model.chain_max_steps);
+    var chainMult = 1 + extraChains * model.chain_step;
+    var implied = row.tvl_usd * model.base_multiple * growthMult * maturity * chainMult;
+    return Math.max(1, Math.round(implied));
   }
 
   function el(tag, attrs) {
