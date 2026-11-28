@@ -178,13 +178,19 @@ function finite(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
+/** Clamp `value` into [`lo`, `hi`]. */
+function clamp(value: number, lo: number, hi: number): number {
+  return Math.min(hi, Math.max(lo, value));
+}
+
 /** A whole day count from `from` to `to`, clamped at zero; null when either date is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
-  const a = Date.parse(`${asOf}T00:00:00Z`);
-  const b = Date.parse(`${listedAt}T00:00:00Z`);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
-  return Math.max(0, Math.floor((a - b) / DAY_MS));
+  const start = Date.parse(`${asOf}T00:00:00Z`);
+  const listed = Date.parse(`${listedAt}T00:00:00Z`);
+  if (!Number.isFinite(start) || !Number.isFinite(listed)) return null;
+  const days = Math.floor((start - listed) / DAY_MS);
+  return Math.max(0, days);
 }
 
 /** The four multipliers and the implied value one protocol gets under `model`. */
@@ -192,16 +198,24 @@ export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   model: ModelConstants,
-): { implied: number; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; age: number | null } {
+): {
+  implied: number;
+  growthPct: number;
+  growthMult: number;
+  maturityMult: number;
+  chainMult: number;
+  age: number | null;
+} {
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finite(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
+  const growthPct = clamp(rawGrowth, model.growth_floor, model.growth_cap);
   const weight = growthPct >= 0 ? model.growth_weight_up : model.growth_weight_down;
   const growthMult = 1 + (growthPct / 100) * weight;
   const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult =
-    model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  const chainMult = 1 + Math.min(Math.max(protocol.chains.length - 1, 0), model.chain_max_steps) * model.chain_step;
+  const ageCapped = clamp(ageForModel, 0, model.maturity_days);
+  const maturityMult = model.maturity_floor + (ageCapped / model.maturity_days) * model.maturity_range;
+  const extraChains = clamp(protocol.chains.length - 1, 0, model.chain_max_steps);
+  const chainMult = 1 + extraChains * model.chain_step;
   const base = protocol.tvl_usd * model.base_multiple;
   const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult));
   return { implied, growthPct, growthMult, maturityMult, chainMult, age };
@@ -238,7 +252,19 @@ export function isRankable(p: SnapshotProtocol): boolean {
 
 /** The snapshot's protocol by slug. */
 function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
-  return new Map(protocols.map((p) => [p.slug, p]));
+  const index = new Map<string, SnapshotProtocol>();
+  for (const protocol of protocols) {
+    index.set(protocol.slug, protocol);
+  }
+  return index;
+}
+
+/** Sort by a number descending, then by slug ascending, so ties break the same way every run. */
+function byValueThenSlug(a: { implied: number; slug: string }, b: { implied: number; slug: string }): number {
+  if (b.implied !== a.implied) return b.implied - a.implied;
+  if (a.slug < b.slug) return -1;
+  if (a.slug > b.slug) return 1;
+  return 0;
 }
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
@@ -247,21 +273,21 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug, even one the snapshot no longer carries.
   for (const slug of snapshot.watchlist) {
-    const p = index.get(slug);
-    if (p !== undefined) chosen.set(slug, p);
+    const protocol = index.get(slug);
+    if (protocol !== undefined) chosen.set(slug, protocol);
   }
   // The early radar: every other pre-token protocol the watchlist rule would
   // keep, below the floor. No TVL cap here: the whole early set is the find.
   const early = snapshot.protocols
     .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
-  for (const p of early) chosen.set(p.slug, p);
+  for (const protocol of early) chosen.set(protocol.slug, protocol);
 
   const scored = [...chosen.values()].map((p) => {
     const v = impliedValue(p, snapshot.as_of, model);
     return { p, ...v };
   });
-  scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  scored.sort((a, b) => byValueThenSlug({ implied: a.implied, slug: a.p.slug }, { implied: b.implied, slug: b.p.slug }));
   return scored.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
@@ -301,22 +327,37 @@ export function stepText(step: FarmStep): string {
 
 /** The first chain a protocol names, or a neutral phrase. */
 function chainOf(p: SnapshotProtocol): string {
-  return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
+  const first = p.chains[0];
+  return first === undefined ? 'its main chain' : first;
 }
+
+/** Capital tiers, largest first: a bigger protocol gets a bigger farm position. */
+const CAPITAL_TIERS: Array<[number, number]> = [
+  [5_000_000_000, 250],
+  [1_000_000_000, 150],
+  [100_000_000, 100],
+];
 
 /** How much capital one farm position needs, from the protocol's own TVL. */
 function capitalFor(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 250;
-  if (p.tvl_usd >= 1_000_000_000) return 150;
-  if (p.tvl_usd >= 100_000_000) return 100;
+  for (const [floor, capital] of CAPITAL_TIERS) {
+    if (p.tvl_usd >= floor) return capital;
+  }
   return 50;
 }
+
+/** Hold windows by age: younger protocols get a longer qualifying window. */
+const HOLD_TIERS: Array<[number, number]> = [
+  [180, 60],
+  [365, 45],
+];
 
 /** How long to hold, from the protocol's age: younger protocols get a longer qualifying window. */
 function holdDaysFor(age: number | null): number {
   if (age === null) return 30;
-  if (age < 180) return 60;
-  if (age < 365) return 45;
+  for (const [maxAge, days] of HOLD_TIERS) {
+    if (age < maxAge) return days;
+  }
   return 30;
 }
 
